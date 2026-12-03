@@ -37,6 +37,14 @@ The web page and APIs answer only requests from this machine, unless an `X-API-K
 pytest tests/test_agent.py tests/test_edge_cases.py tests/test_safety.py
 ```
 
+## Classification check
+
+Runs scripted conversations through your configured model and reports how often the lead is classified as expected. It uses model credits; no messages are sent and nothing is booked.
+
+```bash
+python tests/eval_classification.py
+```
+
 ## Sell something else
 
 Edit [business.py](business.py) for the name, offer, prices and features. The example objections and discovery questions in [agent/prompt.py](agent/prompt.py) are still written around online stores.

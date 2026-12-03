@@ -14,6 +14,7 @@ import html
 import json
 import logging
 import os
+import time
 from contextlib import asynccontextmanager
 from typing import Any, Dict, List, Optional
 
@@ -226,6 +227,7 @@ async def handle_voice_turn(payload: VoiceTurnRequest):
     model_name = get_model_name()
 
     try:
+        started = time.perf_counter()
         response = await client.chat.completions.create(
             model=model_name,
             messages=history,
@@ -291,8 +293,15 @@ async def handle_voice_turn(payload: VoiceTurnRequest):
             assistant_reply = response_msg.content or ""
             history.append({"role": "assistant", "content": assistant_reply})
 
-        # Synthesize real-time neural audio (Microsoft Neural TTS)
+        # Model time covers both completions and any tool execution between them
+        llm_done = time.perf_counter()
+
+        # Synthesize neural audio (Edge TTS)
         audio_base64 = await synthesize_speech_base64(assistant_reply)
+        timings = {
+            "llm_ms": round((llm_done - started) * 1000),
+            "tts_ms": round((time.perf_counter() - llm_done) * 1000),
+        }
 
         # Update transcript in persistent session
         formatted_transcript = _format_history_transcript(history)
@@ -303,6 +312,7 @@ async def handle_voice_turn(payload: VoiceTurnRequest):
             "status": "success",
             "assistant_text": assistant_reply,
             "audio_base64": audio_base64,
+            "timings": timings,
             "tool_events": tool_events,
             "classification": session.classification,
             "mid_call_whatsapp": mid_call_whatsapp_body,
