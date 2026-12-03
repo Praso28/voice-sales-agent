@@ -66,7 +66,7 @@ def run_midcall_demo():
         tools=TOOLS_DEFINITIONS,
         tool_choice="auto",
         temperature=0.7,
-        max_tokens=250,
+        max_completion_tokens=250,
     )
 
     response_msg = response.choices[0].message
@@ -109,7 +109,7 @@ def run_midcall_demo():
             model=model_name,
             messages=messages,
             temperature=0.7,
-            max_tokens=250,
+            max_completion_tokens=250,
         )
         priya_reply = second_res.choices[0].message.content or ""
         print("=" * 70)

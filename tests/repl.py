@@ -91,7 +91,7 @@ def run_repl():
                 tools=TOOLS_DEFINITIONS,
                 tool_choice="auto",
                 temperature=0.7,
-                max_tokens=250,
+                max_completion_tokens=250,
             )
         except Exception as e:
             print(f"\n❌ LLM API Error: {e}\n")
@@ -137,7 +137,7 @@ def run_repl():
                 model=model_name,
                 messages=messages,
                 temperature=0.7,
-                max_tokens=250,
+                max_completion_tokens=250,
             )
             assistant_reply = second_response.choices[0].message.content or ""
         else:

@@ -4,9 +4,10 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{{BUSINESS_NAME}} · Voice agent</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><circle cx='8' cy='8' r='7' fill='%237c8cff'/></svg>">
   <style>
     :root { --bg:#07090f; --card:#10141f; --line:#1e2536; --text:#eef1f8; --muted:#8891a7;
-            --accent:#7c8cff; --hot:#ff6b5e; --warm:#ffb547; --cold:#4cc9f0; --ok:#3ddc97; }
+            --accent:#7c8cff; --hot:#ff6b5e; --warm:#ffb547; --cold:#4cc9f0; --ok:#3ddc97; color-scheme:dark; }
     * { box-sizing:border-box; margin:0; padding:0; }
     [hidden] { display:none !important; }
     body { background:radial-gradient(ellipse at 50% -10%, #1a2044 0%, var(--bg) 55%) fixed; color:var(--text);
@@ -30,7 +31,7 @@
     @keyframes rise { from { opacity:0; transform:translateY(10px); } }
     h1 { font-size:clamp(1.7rem, 4vw, 2.5rem); letter-spacing:-.03em; line-height:1.15; }
     .sub { color:var(--muted); margin-top:.5rem; }
-    .caption { font-size:1.2rem; min-height:3.6rem; max-width:34rem; margin:0 auto 1rem; }
+    .caption { min-height:1.5rem; max-width:34rem; margin:0 auto .6rem; color:var(--warm); font-size:.9rem; }
     .row { display:flex; gap:.6rem; justify-content:center; flex-wrap:wrap; }
     button, select, input { font:inherit; color:inherit; }
     .btn { background:var(--card); border:1px solid var(--line); border-radius:99px; padding:.65rem 1.3rem; cursor:pointer; }
@@ -60,6 +61,20 @@
     details summary { cursor:pointer; color:var(--muted); font-size:.85rem; }
     pre { font-size:.72rem; white-space:pre-wrap; overflow-wrap:anywhere; margin-top:.6rem; color:var(--muted); }
     footer { text-align:center; color:var(--muted); font-size:.75rem; padding:1.5rem; }
+    * { scrollbar-width:thin; scrollbar-color:#2a3350 transparent; }
+    /* During a call the screen fits the window: the transcript and the side panel scroll on their own */
+    @media (min-width:801px) and (min-height:560px) {
+      body.live { height:100vh; height:100dvh; min-height:0; display:flex; flex-direction:column; overflow:hidden; }
+      body.live header { padding:.7rem 1.5rem; }
+      body.live main { flex:1; min-height:0; width:100%; max-width:1180px; padding-bottom:1rem; align-items:stretch; grid-template-rows:minmax(0,1fr); }
+      body.live .stage { display:flex; flex-direction:column; min-height:0; padding:0; }
+      body.live .stage > * { flex-shrink:0; }
+      body.live .orb { width:96px; height:96px; margin:.9rem auto .6rem; }
+      body.live #log { flex:1 1 0; min-height:0; max-height:none; padding-right:.35rem; }
+      body.live #side { min-height:0; overflow-y:auto; padding-right:.25rem; }
+      body.live #side > * { flex-shrink:0; }
+      body.live footer { display:none; }
+    }
     @media (max-width:800px) { body.live main { grid-template-columns:minmax(0,1fr); } .orb { width:130px; height:130px; } }
     @media (prefers-reduced-motion:reduce) { * { animation:none !important; transition:none !important; } }
   </style>
@@ -91,7 +106,9 @@
         </select>
       </div>
 
-      <div class="row" style="margin-top:1rem">
+      <div id="log"></div>
+
+      <div class="row" style="margin-top:.8rem">
         <button class="btn chip" data-say="Haan, hamara designer sarees ka brand hai. 60k-70k budget hai aur 2 weeks mein live chahiye. Payment gateway aur inventory chahiye. Kitna cost lagega?">Ready to buy</button>
         <button class="btn chip" data-say="నమస్తే, మేము ఆర్గానిక్ స్పైసెస్ అమ్ముతాము. ఆన్‌లైన్ స్టోర్ పెట్టాలనుకుంటున్నాము.">Telugu seller</button>
         <button class="btn chip" data-say="I'm driving right now. Can you call me back tomorrow at 10:30 in the morning?">Call me back</button>
@@ -102,7 +119,6 @@
         <input id="text" placeholder="Or type what you would say" autocomplete="off">
         <button class="btn">Send</button>
       </form>
-      <div id="log"></div>
     </section>
 
     <aside id="side">
@@ -134,9 +150,9 @@
       <div class="card">
         <h2><span>Response time</span><span>measured</span></h2>
         <dl>
-          <dt>Model</dt><dd id="tLlm">—</dd>
-          <dt>Speech</dt><dd id="tTts">—</dd>
-          <dt>Round trip</dt><dd id="tTotal">—</dd>
+          <dt>First sentence</dt><dd id="tLlm">—</dd>
+          <dt>First audio</dt><dd id="tTts">—</dd>
+          <dt>Full reply</dt><dd id="tTotal">—</dd>
         </dl>
       </div>
       <details class="card">
@@ -153,6 +169,7 @@
     const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
     let callId = null, live = false, busy = false, muted = false, speaking = false;
     let recognition = null, audio = null, ticker = null, seconds = 0, toolCalls = 0;
+    let queue = [], replying = false, silenced = false;
 
     const STATUS = { idle: 'Tap the orb to start', listening: 'Listening', thinking: 'Thinking', speaking: 'Speaking · tap the orb to interrupt' };
 
@@ -163,9 +180,9 @@
 
     // The mic is only open while the agent is silent, so it never transcribes itself
     function listen() {
-      if (!live || muted || busy || speaking) return;
+      if (!live || busy || speaking) return;
       setState('listening');
-      if (!Recognition || recognition) return;
+      if (muted || !Recognition || recognition) return;
       const rec = recognition = new Recognition();
       rec.lang = $('lang').value;
       rec.onresult = e => { const said = e.results[e.results.length - 1][0].transcript.trim(); if (said) say(said); };
@@ -183,24 +200,44 @@
     }
 
     function stopSpeaking() {
+      queue = [];
+      silenced = true;   // drops the rest of a reply that is still arriving
       if (audio) { audio.pause(); audio = null; }
       if (window.speechSynthesis) speechSynthesis.cancel();
       speaking = false;
     }
 
-    function speak(text, uri) {
+    // Starts a new reply; its sentences are then added with enqueue()
+    function openReply() {
       stopSpeaking();
       stopListening();
+      silenced = false;
+    }
+
+    function enqueue(text, uri) {
+      if (silenced) return;
+      queue.push({ text, uri });
+      if (!speaking) playNext();
+    }
+
+    function playNext() {
+      const next = queue.shift();
+      if (!next) {
+        speaking = false;
+        // Mid-reply gaps keep the mic closed until the next sentence arrives
+        if (replying && !silenced) setState('thinking'); else listen();
+        return;
+      }
       speaking = true;
       setState('speaking');
-      const mine = uri ? new Audio(uri) : null;
-      const done = () => { if (audio === mine) { speaking = false; audio = null; listen(); } };
-      if (mine) {
-        audio = mine;
+      const mine = next.uri ? new Audio(next.uri) : {};
+      audio = mine;
+      const done = () => { if (audio === mine) { audio = null; playNext(); } };
+      if (next.uri) {
         mine.onended = mine.onerror = done;
         mine.play().catch(done);
       } else if (window.speechSynthesis) {
-        const utterance = new SpeechSynthesisUtterance(text);
+        const utterance = new SpeechSynthesisUtterance(next.text);
         utterance.lang = $('lang').value;
         utterance.onend = utterance.onerror = done;
         speechSynthesis.speak(utterance);
@@ -213,7 +250,20 @@
       el.textContent = text;
       $('log').append(el);
       $('log').scrollTop = $('log').scrollHeight;
-      if (role === 'agent') $('caption').textContent = text;
+      return el;
+    }
+
+    // Reads the reply stream: one JSON object per line
+    async function readLines(res, onLine) {
+      const reader = res.body.getReader(), decoder = new TextDecoder();
+      let rest = '';
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        const lines = (rest + decoder.decode(value, { stream: true })).split('\n');
+        rest = lines.pop();
+        lines.filter(Boolean).forEach(line => onLine(JSON.parse(line)));
+      }
     }
 
     async function api(path, body) {
@@ -224,6 +274,7 @@
 
     function resetPanels() {
       $('log').replaceChildren();
+      $('caption').textContent = '';
       $('tools').replaceChildren();
       toolCalls = 0;
       $('toolCount').textContent = '0';
@@ -261,7 +312,8 @@
       busy = false;
       if (!live) return;
       addMessage('agent', data.text);
-      speak(data.text, data.audio_base64);
+      openReply();
+      enqueue(data.text, data.audio_base64);
     }
 
     function render(data) {
@@ -269,7 +321,7 @@
         document.querySelectorAll('.meter span').forEach(s => s.classList.toggle('on', s.dataset.lead === data.classification));
       }
       for (const [key, value] of Object.entries(data.session_state || {})) {
-        if (value && value !== 'N/A' && $(key)) $(key).textContent = value;
+        if (value && !/^(n\/a|unknown|not (mentioned|specified|provided))$/i.test(value) && $(key)) $(key).textContent = value;
       }
       if (data.mid_call_whatsapp) {
         $('waCard').hidden = false;
@@ -294,30 +346,44 @@
       if (!live || busy) return false;
       const id = callId;
       busy = true;
-      stopSpeaking();
-      stopListening();
       addMessage('user', text);
+      openReply();
+      replying = true;
       $('caption').textContent = '';
       setState('thinking');
+      for (const key of ['tLlm', 'tTts', 'tTotal']) $(key).textContent = '—';
       const sentAt = performance.now();
+      const since = () => `${Math.round(performance.now() - sentAt)} ms`;
+      let bubble = null, finished = false;
+      const stale = () => id !== callId || !live;
       try {
-        const data = await api('/api/voice-turn', { call_id: id, message: text });
-        if (id !== callId || !live) return true;
-        const t = data.timings || {};
-        $('tLlm').textContent = t.llm_ms != null ? `${t.llm_ms} ms` : '—';
-        $('tTts').textContent = t.tts_ms != null ? `${t.tts_ms} ms` : '—';
-        $('tTotal').textContent = `${Math.round(performance.now() - sentAt)} ms`;
-        render(data);
-        busy = false;
-        addMessage('agent', data.assistant_text);
-        speak(data.assistant_text, data.audio_base64);
+        const res = await fetch('/api/voice-turn', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ call_id: id, message: text }) });
+        if (!res.ok) throw new Error(`Server returned ${res.status}`);
+        await readLines(res, data => {
+          if (stale()) return;
+          if (data.type === 'audio') {
+            if (!bubble) { bubble = addMessage('agent', data.text); $('tTts').textContent = since(); }
+            else bubble.textContent += ` ${data.text}`;
+            $('log').scrollTop = $('log').scrollHeight;
+            enqueue(data.text, data.audio_base64);
+          } else if (data.type === 'done') {
+            finished = true;
+            const first = data.timings.first_sentence_ms;
+            $('tLlm').textContent = first != null ? `${first} ms` : '—';
+            $('tTotal').textContent = since();
+            render(data);
+          }
+        });
+        if (!finished && !stale()) throw new Error('The reply was cut off');
       } catch (e) {
         console.error(e);
-        if (id !== callId || !live) return true;
-        busy = false;
-        listen();
-        $('caption').textContent = 'That turn failed. Check the server log and try again.';
+        if (!stale()) $('caption').textContent = 'That turn failed. Check the server log and try again.';
       }
+      // A newer call owns these flags once this one has been left behind
+      if (id !== callId) return true;
+      replying = false;
+      busy = false;
+      if (live && !speaking) listen();
       return true;
     }
 
@@ -328,6 +394,7 @@
       clearInterval(ticker);
       stopListening();
       stopSpeaking();
+      replying = false;
       busy = true;
       $('start').disabled = true;
       setState('thinking');
@@ -348,6 +415,7 @@
       $('start').disabled = false;
       $('start').textContent = 'New call';
       setState('idle');
+      $('status').textContent = 'Tap the orb for a new call';
     }
 
     // A typed or sample line starts the call first if needed

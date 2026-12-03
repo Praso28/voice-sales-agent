@@ -21,7 +21,7 @@ FEATURES = [
 ]
 
 GREETING = (
-    f"Hello! Main {AGENT_NAME} baat kar rahi hoon from {BUSINESS_NAME}. "
+    f"Hello! This is {AGENT_NAME} from {BUSINESS_NAME}. "
     f"Are you looking to set up an {OFFERING} for your business?"
 )
 

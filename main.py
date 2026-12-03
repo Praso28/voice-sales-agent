@@ -2,7 +2,7 @@
 
 Routes:
 - / and /voice-call: browser voice simulator
-- /api/voice-turn: one dialogue turn with tool calling and speech synthesis
+- /api/voice-turn: one dialogue turn with tool calling, streamed sentence by sentence
 - /api/end-call: post-call WhatsApp follow-up
 - /trigger-call: outbound call through Vapi (API key checked if configured)
 - /vapi/webhook: mid-call tool execution and end-of-call reports
@@ -11,9 +11,11 @@ Routes:
 
 import hmac
 import html
+import asyncio
 import json
 import logging
 import os
+import re
 import time
 from contextlib import asynccontextmanager
 from typing import Any, Dict, List, Optional
@@ -21,7 +23,7 @@ from typing import Any, Dict, List, Optional
 import httpx
 from fastapi import FastAPI, HTTPException, Request, BackgroundTasks, Header, Depends, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, StreamingResponse
 from pydantic import BaseModel
 
 from business import AGENT_NAME, BUSINESS_NAME, GREETING, mid_call_message
@@ -32,12 +34,12 @@ from agent.tools import (
     get_or_create_session,
     save_session_to_db,
     active_sessions,
-    TOOLS_DEFINITIONS,
 )
+from agent.classifier import ANNOUNCEMENTS, REPLY_NOTE, classify, reply_tools
 from agent.prompt import get_system_prompt, get_follow_up_prompt
 from services.whatsapp import delivery_mode, send_whatsapp_message
 from services.vapi import place_call
-from services.tts import synthesize_speech_base64
+from services.tts import detect_language_script, synthesize_speech_base64
 from agent.llm import get_async_llm_client, get_model_name, is_azure_configured
 
 # Configure logging
@@ -201,57 +203,102 @@ def _format_history_transcript(history_list: List[Any]) -> str:
     return "\n".join(lines)
 
 
-@app.post("/api/voice-turn", dependencies=[Depends(require_local_or_api_key)])
-async def handle_voice_turn(payload: VoiceTurnRequest):
-    """Processes a spoken utterance turn with Azure GPT-4o, runs tools, and synthesizes neural audio."""
-    call_id = payload.call_id
-    user_text = payload.message.strip()
+# A spoken chunk ends at punctuation followed by a space (so "1.2L" stays whole) or at a dash
+SENTENCE_END = re.compile(r"[.!?।](?=\s)|—")
+background_turns: set = set()
+
+
+async def _stream_completion(client, history, on_text, **kwargs):
+    """Streams one completion. Passes text to on_text and returns (text, tool_calls)."""
+    stream = await client.chat.completions.create(
+        model=get_model_name(),
+        messages=history,
+        temperature=0.7,
+        max_completion_tokens=250,
+        stream=True,
+        **kwargs,
+    )
+    text, calls = "", {}
+    async for chunk in stream:
+        if not chunk.choices:
+            continue
+        delta = chunk.choices[0].delta
+        if delta.content:
+            text += delta.content
+            on_text(delta.content)
+        for part in delta.tool_calls or []:
+            call = calls.setdefault(
+                part.index, {"id": "", "type": "function", "function": {"name": "", "arguments": ""}}
+            )
+            call["id"] = part.id or call["id"]
+            if part.function:
+                call["function"]["name"] += part.function.name or ""
+                call["function"]["arguments"] += part.function.arguments or ""
+    return text, [calls[i] for i in sorted(calls)]
+
+
+async def _run_voice_turn(call_id: str, user_text: str, events: asyncio.Queue):
+    """Produces one reply. Each finished sentence is queued for speech while the model is still writing."""
     recipient_phone = settings.PILOT_PHONE_NUMBER  # simulator never targets other numbers
+    started = time.perf_counter()
+    buffer, spoken = "", []
 
-    session = get_or_create_session(call_id, recipient_phone)
+    def elapsed() -> int:
+        return round((time.perf_counter() - started) * 1000)
 
-    # Initialize conversation history if needed
-    if call_id not in web_conversation_history:
-        web_conversation_history[call_id] = [
-            {"role": "system", "content": get_system_prompt()},
-            {
-                "role": "assistant",
-                "content": GREETING,
-            },
-        ]
+    first_sentence_ms = None
 
-    history = web_conversation_history[call_id]
-    history.append({"role": "user", "content": user_text})
+    def speak(sentence: str):
+        nonlocal first_sentence_ms
+        sentence = sentence.strip()
+        if not sentence:
+            return
+        if first_sentence_ms is None:
+            first_sentence_ms = elapsed()
+        spoken.append(sentence)
+        events.put_nowait((sentence, asyncio.create_task(synthesize_speech_base64(sentence))))
 
-    client = get_async_llm_client()
-    model_name = get_model_name()
+    def on_text(piece: str):
+        nonlocal buffer
+        buffer += piece
+        while (end := SENTENCE_END.search(buffer)):
+            speak(buffer[:end.end()])
+            buffer = buffer[end.end():]
+
+    def flush():
+        nonlocal buffer
+        speak(buffer)
+        buffer = ""
 
     try:
-        started = time.perf_counter()
-        response = await client.chat.completions.create(
-            model=model_name,
-            messages=history,
-            tools=TOOLS_DEFINITIONS,
-            tool_choice="auto",
-            temperature=0.7,
-            max_tokens=250,
-        )
+        session = get_or_create_session(call_id, recipient_phone)
+        if call_id not in web_conversation_history:
+            web_conversation_history[call_id] = [
+                {"role": "system", "content": f"{get_system_prompt()}\n\n{REPLY_NOTE}"},
+                {"role": "assistant", "content": GREETING},
+            ]
+        history = web_conversation_history[call_id]
+        history.append({"role": "user", "content": user_text})
 
-        response_msg = response.choices[0].message
+        client = get_async_llm_client()
+        # Scoring runs beside the reply so the caller is not kept waiting for it
+        scoring = asyncio.create_task(classify(client, list(history)))
+        text, tool_calls = await _stream_completion(
+            client, history, on_text, **reply_tools(user_text)
+        )
+        flush()
         tool_events = []
         mid_call_whatsapp_body = None
 
-        if response_msg.tool_calls:
-            history.append(response_msg.model_dump())
-
-            for tool_call in response_msg.tool_calls:
-                fn_name = tool_call.function.name
+        if tool_calls:
+            tool_messages = []
+            for tool_call in tool_calls:
+                fn_name = tool_call["function"]["name"]
                 try:
-                    fn_args = json.loads(tool_call.function.arguments)
+                    fn_args = json.loads(tool_call["function"]["arguments"])
                 except Exception:
                     fn_args = {}
 
-                # Execute tool asynchronously
                 tool_result = await execute_tool_call(
                     name=fn_name,
                     args=fn_args,
@@ -259,60 +306,54 @@ async def handle_voice_turn(payload: VoiceTurnRequest):
                     recipient_phone=recipient_phone,
                     dry_run=True,
                 )
+                tool_events.append({"name": fn_name, "args": fn_args, "result": tool_result})
 
-                tool_events.append({
-                    "name": fn_name,
-                    "args": fn_args,
-                    "result": tool_result,
-                })
-
-                if tool_result.get("whatsapp"):
-                    mid_call_whatsapp_body = mid_call_message(
-                        fn_args.get('products', 'your brand'),
-                        settings.MY_CONTACT_NUMBER,
-                        settings.PORTFOLIO_URL,
-                    )
-
-                history.append({
+                tool_messages.append({
                     "role": "tool",
-                    "tool_call_id": tool_call.id,
+                    "tool_call_id": tool_call["id"],
                     "name": fn_name,
                     "content": json.dumps(tool_result),
                 })
 
-            # Get Priya's final verbal response after tool execution
-            second_res = await client.chat.completions.create(
-                model=model_name,
-                messages=history,
-                temperature=0.7,
-                max_tokens=250,
-            )
-            assistant_reply = second_res.choices[0].message.content or ""
-            history.append({"role": "assistant", "content": assistant_reply})
-        else:
-            assistant_reply = response_msg.content or ""
-            history.append({"role": "assistant", "content": assistant_reply})
+            history.append({"role": "assistant", "content": text or None, "tool_calls": tool_calls})
+            history.extend(tool_messages)
 
-        # Model time covers both completions and any tool execution between them
-        llm_done = time.perf_counter()
+            # The verbal reply that follows the tool results
+            text, _ = await _stream_completion(client, history, on_text)
+            flush()
 
-        # Synthesize neural audio (Edge TTS)
-        audio_base64 = await synthesize_speech_base64(assistant_reply)
-        timings = {
-            "llm_ms": round((llm_done - started) * 1000),
-            "tts_ms": round((time.perf_counter() - llm_done) * 1000),
-        }
+        llm_ms = elapsed()
 
-        # Update transcript in persistent session
-        formatted_transcript = _format_history_transcript(history)
-        session.transcript = formatted_transcript
+        try:
+            lead = await scoring
+            if lead:
+                result = await execute_tool_call(
+                    name="classify_lead", args=lead, call_id=call_id,
+                    recipient_phone=recipient_phone, dry_run=True,
+                )
+                tool_events.append({"name": "classify_lead", "args": lead, "result": result})
+                if result.get("whatsapp"):
+                    mid_call_whatsapp_body = mid_call_message(
+                        lead.get("products", "your brand"),
+                        settings.MY_CONTACT_NUMBER,
+                        settings.PORTFOLIO_URL,
+                    )
+                if result.get("whatsapp") in ("sent", "simulated"):
+                    announcement = ANNOUNCEMENTS[detect_language_script(" ".join(spoken))]
+                    speak(announcement)
+                    text = f"{text} {announcement}".strip()
+        except Exception as e:
+            logger.error(f"Lead scoring failed: {e}")
+
+        history.append({"role": "assistant", "content": text})
+
+        session.transcript = _format_history_transcript(history)
         save_session_to_db(session)
 
-        return {
-            "status": "success",
-            "assistant_text": assistant_reply,
-            "audio_base64": audio_base64,
-            "timings": timings,
+        events.put_nowait({
+            "type": "done",
+            "assistant_text": " ".join(spoken),
+            "timings": {"first_sentence_ms": first_sentence_ms, "llm_ms": llm_ms},
             "tool_events": tool_events,
             "classification": session.classification,
             "mid_call_whatsapp": mid_call_whatsapp_body,
@@ -324,12 +365,33 @@ async def handle_voice_turn(payload: VoiceTurnRequest):
                 "budget": session.budget,
                 "timeline": session.timeline,
                 "features": session.features,
-            }
-        }
-
+            },
+        })
     except Exception as e:
         logger.error(f"Error in voice turn: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        events.put_nowait({"type": "error"})
+
+
+@app.post("/api/voice-turn", dependencies=[Depends(require_local_or_api_key)])
+async def handle_voice_turn(payload: VoiceTurnRequest):
+    """Streams one dialogue turn as JSON lines: an "audio" line per sentence, then "done" or "error"."""
+    events: asyncio.Queue = asyncio.Queue()
+    # Runs on its own so tools and the transcript still complete if the browser disconnects
+    task = asyncio.create_task(_run_voice_turn(payload.call_id, payload.message.strip(), events))
+    background_turns.add(task)
+    task.add_done_callback(background_turns.discard)
+
+    async def lines():
+        while True:
+            item = await events.get()
+            if isinstance(item, tuple):
+                sentence, speech = item
+                item = {"type": "audio", "text": sentence, "audio_base64": await speech}
+            yield json.dumps(item, ensure_ascii=False) + "\n"
+            if item["type"] != "audio":
+                return
+
+    return StreamingResponse(lines(), media_type="application/x-ndjson")
 
 
 @app.post("/api/end-call", dependencies=[Depends(require_local_or_api_key)])

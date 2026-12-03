@@ -40,7 +40,7 @@ async def test_single_turn_latency(client, model_name: str, turn_number: int, pr
         model=model_name,
         messages=messages,
         temperature=0.7,
-        max_tokens=150,
+        max_completion_tokens=150,
         stream=True,
     )
 

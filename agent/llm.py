@@ -1,6 +1,7 @@
 """LLM client factory supporting Standard OpenAI, Azure AI Foundry endpoints, and classic Azure OpenAI."""
 
 import logging
+from functools import lru_cache
 from typing import Union
 from openai import OpenAI, AsyncOpenAI, AzureOpenAI, AsyncAzureOpenAI
 from config import settings
@@ -49,6 +50,7 @@ def get_sync_llm_client() -> Union[OpenAI, AzureOpenAI]:
         return OpenAI(api_key=settings.OPENAI_API_KEY or "dummy_key")
 
 
+@lru_cache(maxsize=1)  # one client, so turns reuse the open connection
 def get_async_llm_client() -> Union[AsyncOpenAI, AsyncAzureOpenAI]:
     """Returns an asynchronous client (for FastAPI backend)."""
     if is_azure_configured():

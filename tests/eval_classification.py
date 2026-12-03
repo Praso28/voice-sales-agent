@@ -1,10 +1,11 @@
 """Scores hot / warm / cold classification on scripted conversations.
 
-Calls the configured model (costs credits). Tools are never executed, so nothing
-is sent or booked.
+Calls the configured model (costs credits) through the simulator's lead scorer.
+Tools are never executed, so nothing is sent or booked. The phone path (Vapi)
+classifies inside the conversation model and is not covered.
 """
 
-import json
+import asyncio
 import os
 import sys
 
@@ -12,9 +13,8 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 if sys.platform == "win32":
     sys.stdout.reconfigure(encoding="utf-8")
 
-from agent.llm import get_model_name, get_sync_llm_client
-from agent.prompt import get_system_prompt
-from agent.tools import TOOLS_DEFINITIONS
+from agent.classifier import classify
+from agent.llm import get_async_llm_client, get_model_name
 from business import GREETING
 
 CASES = [
@@ -28,33 +28,22 @@ CASES = [
     ("cold", ["Bas dekh rahe hain, kuch lena nahi hai abhi. Details share nahi karna."]),
     ("cold", ["Not interested, I only picked up out of curiosity."]),
 ]
-NUDGE = "That's all I can tell you for now. I have to go."
+async def score(turns):
+    """Scores the customer turns the way the browser simulator does."""
+    history = [{"role": "assistant", "content": GREETING}]
+    history += [{"role": "user", "content": turn} for turn in turns]
+    lead = await classify(get_async_llm_client(), history)
+    return lead and lead.get("classification")
 
 
-def classify(client, turns):
-    """Plays the customer turns and returns the first classification made, or None."""
-    messages = [{"role": "system", "content": get_system_prompt()}, {"role": "assistant", "content": GREETING}]
-    for turn in [*turns, NUDGE]:
-        messages.append({"role": "user", "content": turn})
-        reply = client.chat.completions.create(
-            model=get_model_name(), messages=messages, tools=TOOLS_DEFINITIONS, temperature=0
-        ).choices[0].message
-        for call in reply.tool_calls or []:
-            if call.function.name == "classify_lead":
-                return json.loads(call.function.arguments).get("classification")
-        messages.append({"role": "assistant", "content": reply.content or "Okay, noted."})
-    return None
-
-
-def main():
-    client = get_sync_llm_client()
+async def main():
     correct = 0
     for expected, turns in CASES:
-        got = classify(client, turns)
+        got = await score(turns)
         correct += got == expected
         print(f"{'PASS' if got == expected else 'FAIL'}  expected {expected:<4}  got {got or 'none':<4}  {turns[0][:60]}")
     print(f"\n{correct}/{len(CASES)} classified as expected with {get_model_name()}")
 
 
 if __name__ == "__main__":
-    main()
+    asyncio.run(main())
