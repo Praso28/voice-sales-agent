@@ -13,11 +13,8 @@ A voice agent that talks to a prospect in Telugu, Hindi or English, qualifies th
 
 ## Known limitations
 
-- Scheduled callbacks are logged when they fire; no call is placed.
-- The model is not given today's date, so spoken times can resolve to the wrong day.
-- A callback that fails to book still reports success.
-- Some failed or simulated WhatsApp sends are reported as delivered.
-- `/api/voice-turn` and `/api/end-call` have no authentication, and the tool panel is open to script injection. **Run it locally only.**
+- Callbacks are dialled only when Vapi is configured, and only while the server is running or within an hour of restarting.
+- The browser simulator never sends WhatsApp messages, books calls or dials.
 - Phone calls through Vapi have not been verified end to end. Latency has not been measured here.
 
 ## Run it
@@ -32,12 +29,12 @@ uvicorn main:app --host 127.0.0.1 --port 8000
 
 Open http://127.0.0.1:8000 for the simulator, or run `python tests/repl.py` for a text-only conversation.
 
-Note that ending a call sends a real WhatsApp if Twilio credentials are set. Set `DRY_RUN=true` to prevent that.
+The web page and APIs answer only requests from this machine, unless an `X-API-Key` matching `API_SECRET_KEY` is sent. For phone calls through a tunnel, set `VAPI_WEBHOOK_SECRET` before running `setup_vapi.py`.
 
 ## Tests
 
 ```bash
-pytest tests/test_agent.py tests/test_edge_cases.py
+pytest tests/test_agent.py tests/test_edge_cases.py tests/test_safety.py
 ```
 
 ## Sell something else

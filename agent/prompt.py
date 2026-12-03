@@ -3,6 +3,9 @@
 Business details come from business.py.
 """
 
+from datetime import datetime, timedelta, timezone
+from typing import Optional
+
 from business import (
     AGENT_NAME, AUDIENCE, BUSINESS_NAME, CUSTOM_PRICE_RANGE, DELIVERY_TIME,
     FEATURES, OFFERING, STARTING_PRICE, TAGLINE,
@@ -104,9 +107,21 @@ ARTICLE 8: HARD GUARDRAILS
 """
 
 
-def get_system_prompt() -> str:
-    """Returns the main voice agent system prompt."""
-    return SYSTEM_PROMPT.strip()
+IST = timezone(timedelta(hours=5, minutes=30))
+
+
+def get_system_prompt(now_text: Optional[str] = None) -> str:
+    """Returns the system prompt with the current date and time (IST).
+
+    Pass now_text to supply a placeholder that another platform fills in per call.
+    """
+    now_text = now_text or datetime.now(IST).strftime("%A, %d %B %Y, %H:%M")
+    return (
+        f"{SYSTEM_PROMPT.strip()}\n\n"
+        f"CURRENT DATE AND TIME (IST, +05:30): {now_text}\n"
+        "Resolve spoken times such as 'tomorrow' from this. Callbacks must be in the future. "
+        "Only tell the prospect something was sent or booked if the tool result says so."
+    )
 
 
 def get_follow_up_prompt(transcript: str, contact_number: str, portfolio_url: str = "") -> str:

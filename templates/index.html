@@ -669,7 +669,7 @@
       <div class="inspector-card" id="postCallCard" style="display: none;">
         <div class="card-header">
           <h2><span>📋</span> Post-Call Follow-Up</h2>
-          <span style="font-size: 0.75rem; color: var(--accent-emerald);">Delivered</span>
+          <span style="font-size: 0.75rem; color: var(--accent-emerald);">Simulated (not sent)</span>
         </div>
         <div id="postCallWhatsAppBox" class="whatsapp-preview-box" style="background: #1e1b4b; border-color: #4f46e5; color: #e0e7ff;">
           Generating summary...
@@ -828,6 +828,7 @@
           })
         });
 
+        if (!response.ok) throw new Error(`Server returned ${response.status}`);
         const data = await response.json();
 
         // Update lead telemetry
@@ -856,8 +857,10 @@
           const waBox = document.getElementById('midCallWhatsAppBox');
           waBox.style.display = 'block';
           waBox.innerText = data.mid_call_whatsapp;
-          document.getElementById('waStatusBadge').innerText = 'Delivered Mid-Call';
-          document.getElementById('waStatusBadge').style.color = '#34d399';
+          const waStatus = data.mid_call_whatsapp_status;
+          const waBadge = document.getElementById('waStatusBadge');
+          waBadge.innerText = waStatus === 'sent' ? 'Sent mid-call' : waStatus === 'simulated' ? 'Simulated (not sent)' : 'Send failed';
+          waBadge.style.color = waStatus === 'failed' ? '#f87171' : '#34d399';
         }
 
         // Render Priya's spoken reply
@@ -905,15 +908,20 @@
 
       const pill = document.createElement('div');
       pill.className = 'tool-event-pill';
-      pill.innerHTML = `
-        <div class="tool-event-header">
-          <span>⚡ ${toolName}</span>
-          <span style="font-size: 0.7rem; color: #34d399;">Success</span>
-        </div>
-        <div style="font-family: 'JetBrains Mono', monospace; font-size: 0.72rem; color: #9ca3af; margin-top: 0.2rem;">
-          ${JSON.stringify(args)}
-        </div>
-      `;
+      // Build with textContent: tool arguments come from the model and must not be parsed as HTML
+      const header = document.createElement('div');
+      header.className = 'tool-event-header';
+      const label = document.createElement('span');
+      label.textContent = `⚡ ${toolName}`;
+      const outcome = document.createElement('span');
+      const ok = result && result.status === 'success';
+      outcome.textContent = ok ? 'Success' : 'Failed';
+      outcome.style.cssText = `font-size: 0.7rem; color: ${ok ? '#34d399' : '#f87171'};`;
+      header.append(label, outcome);
+      const detail = document.createElement('div');
+      detail.style.cssText = "font-family: 'JetBrains Mono', monospace; font-size: 0.72rem; color: #9ca3af; margin-top: 0.2rem;";
+      detail.textContent = JSON.stringify(args);
+      pill.append(header, detail);
       stream.prepend(pill);
     }
 
@@ -992,12 +1000,14 @@
           })
         });
 
+        if (!res.ok) throw new Error(`Server returned ${res.status}`);
         const data = await res.json();
         document.getElementById('postCallCard').style.display = 'block';
         document.getElementById('postCallWhatsAppBox').innerText = data.follow_up_message;
         document.getElementById('callSubtitle').innerText = 'Post-call follow-up successfully generated!';
       } catch (err) {
         console.error("End call error:", err);
+        document.getElementById('callSubtitle').innerText = 'Could not generate the follow-up.';
       }
     }
 

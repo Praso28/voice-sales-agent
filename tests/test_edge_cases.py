@@ -125,7 +125,7 @@ async def test_unknown_tool_dispatch_returns_error():
 @pytest.mark.anyio
 async def test_schedule_callback_malformed_iso_graceful():
     """If LLM passes a raw natural-language time string instead of ISO 8601,
-    schedule_callback must not crash — it should log a warning and succeed."""
+    schedule_callback must not crash — it must report an error, not crash or claim success."""
     call_id = "test_bad_iso_004"
     get_or_create_session(call_id, "+919999999999")
 
@@ -144,10 +144,7 @@ async def test_schedule_callback_malformed_iso_graceful():
             call_id=call_id,
             recipient_phone="+919999999999",
         )
-        # Must succeed (graceful degradation) — not raise or return error
-        assert result["status"] == "success", (
-            f"schedule_callback must degrade gracefully for malformed time '{bad_time}', got: {result}"
-        )
+        assert result["status"] == "error", f"'{bad_time}' must not be reported as booked: {result}"
 
 
 # ---------------------------------------------------------------------------

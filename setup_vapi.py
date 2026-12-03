@@ -19,6 +19,10 @@ from agent.prompt import get_system_prompt
 from agent.tools import TOOLS_DEFINITIONS
 
 
+# Filled in by Vapi at call time, so the date never goes stale
+VAPI_NOW = '{{"now" | date: "%A, %d %B %Y, %H:%M", "Asia/Kolkata"}}'
+
+
 def setup_or_update_assistant(server_url: str = ""):
     api_key = settings.VAPI_API_KEY or os.environ.get("VAPI_API_KEY")
     if not api_key:
@@ -43,6 +47,13 @@ def setup_or_update_assistant(server_url: str = ""):
         "Content-Type": "application/json",
     }
 
+    server = {"url": webhook_endpoint}
+    if settings.VAPI_WEBHOOK_SECRET:
+        server["secret"] = settings.VAPI_WEBHOOK_SECRET
+    else:
+        print("\n❌ Set VAPI_WEBHOOK_SECRET in .env first; the webhook rejects remote requests without it.\n")
+        return
+
     # Format tools for Vapi with server URL attached
     vapi_tools = []
     for tool in TOOLS_DEFINITIONS:
@@ -55,9 +66,7 @@ def setup_or_update_assistant(server_url: str = ""):
                 "description": fn_data["description"],
                 "parameters": fn_data["parameters"],
             },
-            "server": {
-                "url": webhook_endpoint,
-            },
+            "server": server,
         })
 
     if settings.AZURE_OPENAI_API_KEY and settings.AZURE_OPENAI_ENDPOINT:
@@ -69,7 +78,7 @@ def setup_or_update_assistant(server_url: str = ""):
             "messages": [
                 {
                     "role": "system",
-                    "content": get_system_prompt(),
+                    "content": get_system_prompt(VAPI_NOW),
                 }
             ],
             "tools": vapi_tools,
@@ -83,7 +92,7 @@ def setup_or_update_assistant(server_url: str = ""):
             "messages": [
                 {
                     "role": "system",
-                    "content": get_system_prompt(),
+                    "content": get_system_prompt(VAPI_NOW),
                 }
             ],
             "tools": vapi_tools,
@@ -116,7 +125,7 @@ def setup_or_update_assistant(server_url: str = ""):
         },
         "backgroundSound": "office",
         "backchannelingEnabled": True,
-        "serverUrl": webhook_endpoint,
+        "server": server,
         "serverMessages": [
             "end-of-call-report",
             "status-update",

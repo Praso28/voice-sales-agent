@@ -50,6 +50,17 @@ def _send_twilio_sync(recipient: str, sender: str, message_body: str) -> str:
     return msg.sid
 
 
+def delivery_mode(dry_run: Optional[bool] = None) -> str:
+    """Returns "simulated", "live" or "unconfigured" for a send with this setting."""
+    if dry_run is None:
+        dry_run = settings.DRY_RUN or os.environ.get("DRY_RUN", "false").lower() in ["1", "true", "yes"]
+    if dry_run:
+        return "simulated"
+    if settings.TWILIO_ACCOUNT_SID and settings.TWILIO_AUTH_TOKEN:
+        return "live"
+    return "unconfigured"
+
+
 async def send_whatsapp_message(
     to_number: str,
     message_body: str,
@@ -60,13 +71,12 @@ async def send_whatsapp_message(
     recipient = format_whatsapp_number(to_number)
     sender = settings.TWILIO_WA_FROM
 
-    # Determine dry-run mode
-    if dry_run is None:
-        is_dry_run = settings.DRY_RUN or os.environ.get("DRY_RUN", "false").lower() in ["1", "true", "yes"]
-    else:
-        is_dry_run = dry_run
+    mode = delivery_mode(dry_run)
+    if mode == "unconfigured":
+        logger.error("WhatsApp not sent: Twilio credentials are missing.")
+        return False
 
-    if not is_dry_run and settings.TWILIO_ACCOUNT_SID and settings.TWILIO_AUTH_TOKEN:
+    if mode == "live":
         for attempt in range(1, max_retries + 2):
             try:
                 # Offload blocking network call to thread pool

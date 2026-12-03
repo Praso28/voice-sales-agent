@@ -40,7 +40,7 @@ class Settings(BaseSettings):
     # Security & API Protection
     API_SECRET_KEY: Optional[str] = None
     VAPI_WEBHOOK_SECRET: Optional[str] = None
-    ALLOWED_HOSTS: List[str] = ["*"]
+    ALLOWED_HOSTS: List[str] = []  # extra CORS origins
 
     # Operation Mode
     DRY_RUN: bool = False

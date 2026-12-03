@@ -35,7 +35,7 @@ card(0.4, 3.4, "Caller", ["Phone call (Vapi)", "or browser simulator", "Telugu /
 card(5.2, 3.4, "Voice pipeline", ["Phone: Deepgram, ElevenLabs", "Browser: Web Speech,", "Edge TTS"], "#06b6d4")
 card(10.0, 3.4, "Language model", ["OpenAI or Azure OpenAI", "classify_lead", "schedule_callback"], "#6366f1")
 card(10.0, 0.4, "FastAPI backend", ["Tool webhook", "Post-call follow-up"], "#6366f1")
-card(5.2, 0.4, "Storage and jobs", ["SQLite sessions", "APScheduler", "(callbacks are logged only)"], "#f59e0b")
+card(5.2, 0.4, "Storage and jobs", ["SQLite sessions", "APScheduler", "(dials callbacks via Vapi)"], "#f59e0b")
 card(0.4, 0.4, "WhatsApp", ["Twilio", "Mid-call overview (hot)", "Follow-up after the call"], "#10b981")
 
 arrow((4.1, 4.5), (5.1, 4.5))

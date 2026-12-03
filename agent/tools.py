@@ -10,16 +10,18 @@ import asyncio
 import json
 import logging
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, Field
 
 from business import mid_call_message
 from config import settings
-from services.whatsapp import send_whatsapp_message, send_whatsapp_message_sync
+from services.whatsapp import delivery_mode, send_whatsapp_message
 from scheduler import get_scheduler
 
 logger = logging.getLogger(__name__)
+
+IST = timezone(timedelta(hours=5, minutes=30))
 
 
 # ---------------------------------------------------------------------------
@@ -285,24 +287,24 @@ async def handle_classify_lead(
         f"🎯 [CLASSIFICATION] Call {call_id} classified as {classification.upper()}. Reason: {reason}"
     )
 
-    wa_result_text = ""
+    whatsapp = None  # "sent", "simulated" or "failed" when a send is attempted
     # Mid-call action on HOT intent
     if classification == "hot" and not session.whatsapp_mid_call_sent:
         target_number = recipient_phone or session.phone_number or settings.PILOT_PHONE_NUMBER
         message = mid_call_message(products, settings.MY_CONTACT_NUMBER, settings.PORTFOLIO_URL)
+        mode = delivery_mode(dry_run)
         success = await send_whatsapp_message(to_number=target_number, message_body=message, dry_run=dry_run)
         session.whatsapp_mid_call_sent = success
-        if success:
-            wa_result_text = " Mid-call WhatsApp portfolio successfully delivered to customer."
-        else:
-            wa_result_text = " WhatsApp dispatch logged."
+        whatsapp = ("simulated" if mode == "simulated" else "sent") if success else "failed"
 
     save_session_to_db(session)
 
     return {
         "status": "success",
         "classification": classification,
-        "message": f"Lead classified as {classification}.{wa_result_text}",
+        "whatsapp": whatsapp,
+        "message": f"Lead classified as {classification}."
+        + (f" WhatsApp overview: {whatsapp}." if whatsapp else ""),
     }
 
 
@@ -311,33 +313,44 @@ async def handle_schedule_callback(
     scheduled_time_iso: str,
     notes: str,
     recipient_phone: Optional[str] = None,
+    dry_run: Optional[bool] = None,
 ) -> Dict[str, Any]:
-    """Handles schedule_callback execution asynchronously."""
+    """Books a callback. Reports an error if nothing could be booked."""
     session = get_or_create_session(call_id, recipient_phone or "")
+
+    def failed(reason: str) -> Dict[str, Any]:
+        logger.warning(f"Callback not booked for {call_id}: {reason}")
+        return {"status": "error", "message": f"Callback NOT booked: {reason}"}
+
+    try:
+        when = datetime.fromisoformat(scheduled_time_iso)
+    except (TypeError, ValueError):
+        return failed("the time was not a valid ISO 8601 datetime. Ask the caller to confirm it.")
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=IST)
+    if when <= datetime.now(IST):
+        return failed("that time is in the past. Ask the caller for a future time.")
+
+    simulated = settings.DRY_RUN if dry_run is None else dry_run
+    if not simulated:
+        target = recipient_phone or session.phone_number or settings.PILOT_PHONE_NUMBER
+        try:
+            if not get_scheduler().add_callback_job(target_phone=target, run_date=when, notes=notes):
+                return failed("the scheduler is not running.")
+        except Exception as e:
+            return failed(f"the scheduler rejected it ({e}).")
+
     session.scheduled_callback_iso = scheduled_time_iso
     session.callback_notes = notes
-
-    logger.info(
-        f"📅 [SCHEDULE CALLBACK] Call {call_id} scheduled for {scheduled_time_iso}. Notes: {notes}"
-    )
-
-    human_time = scheduled_time_iso
-    try:
-        dt = datetime.fromisoformat(scheduled_time_iso)
-        human_time = dt.strftime("%A, %d %B at %I:%M %p IST")
-        scheduler = get_scheduler()
-        target_num = recipient_phone or session.phone_number or settings.PILOT_PHONE_NUMBER
-        scheduler.add_callback_job(target_phone=target_num, run_date=dt, notes=notes)
-    except Exception as e:
-        logger.warning(f"Error parsing date or adding scheduler job: {e}")
-
     save_session_to_db(session)
 
+    human_time = when.astimezone(IST).strftime("%A, %d %B at %I:%M %p IST")
     return {
         "status": "success",
+        "simulated": simulated,
         "scheduled_time": scheduled_time_iso,
         "human_readable_time": human_time,
-        "message": f"Callback successfully scheduled for {human_time}.",
+        "message": f"Callback {'simulated' if simulated else 'booked'} for {human_time}.",
     }
 
 
@@ -367,6 +380,7 @@ async def execute_tool_call(
             scheduled_time_iso=args.get("scheduled_time_iso", ""),
             notes=args.get("notes", ""),
             recipient_phone=recipient_phone,
+            dry_run=dry_run,
         )
     else:
         return {"status": "error", "message": f"Unknown tool: {name}"}

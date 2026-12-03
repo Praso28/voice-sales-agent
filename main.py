@@ -9,6 +9,7 @@ Routes:
 - /health: service status
 """
 
+import hmac
 import html
 import json
 import logging
@@ -33,7 +34,8 @@ from agent.tools import (
     TOOLS_DEFINITIONS,
 )
 from agent.prompt import get_system_prompt, get_follow_up_prompt
-from services.whatsapp import send_whatsapp_message
+from services.whatsapp import delivery_mode, send_whatsapp_message
+from services.vapi import place_call
 from services.tts import synthesize_speech_base64
 from agent.llm import get_async_llm_client, get_model_name, is_azure_configured
 
@@ -83,30 +85,38 @@ app.add_middleware(
 # Security Dependencies
 # ---------------------------------------------------------------------------
 
-async def verify_api_key(x_api_key: Optional[str] = Header(None)):
-    """Validates API Key if configured in settings."""
-    if settings.API_SECRET_KEY:
-        if not x_api_key or x_api_key != settings.API_SECRET_KEY:
-            logger.warning("⛔ Unauthorized access attempt on protected endpoint.")
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Invalid or missing X-API-Key header",
-            )
-    return True
+def _is_local(request: Request) -> bool:
+    """True only for a direct request from this machine (not through a tunnel or proxy)."""
+    forwarded = any(h in request.headers for h in ("x-forwarded-for", "x-forwarded-host", "forwarded"))
+    client = request.client.host if request.client else ""
+    return (
+        not forwarded
+        and client in ("127.0.0.1", "::1")
+        and request.url.hostname in ("127.0.0.1", "localhost", "::1")
+    )
 
 
-async def verify_webhook_secret(
-    request: Request,
-    x_vapi_secret: Optional[str] = Header(None),
-):
-    """Optionally validates Vapi webhook signature/secret."""
+def _matches(given: Optional[str], expected: Optional[str]) -> bool:
+    return bool(given and expected) and hmac.compare_digest(given.encode(), expected.encode())
+
+
+async def require_local_or_api_key(request: Request, x_api_key: Optional[str] = Header(None)):
+    """Local requests are allowed; anything else needs the X-API-Key header."""
+    if _is_local(request) or _matches(x_api_key, settings.API_SECRET_KEY):
+        return True
+    logger.warning("⛔ Rejected unauthorized request.")
+    raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or missing X-API-Key header")
+
+
+async def verify_webhook_secret(request: Request, x_vapi_secret: Optional[str] = Header(None)):
+    """Remote webhook calls must carry the shared secret."""
     if settings.VAPI_WEBHOOK_SECRET:
-        if not x_vapi_secret or x_vapi_secret != settings.VAPI_WEBHOOK_SECRET:
-            logger.warning("⛔ Unauthorized Vapi Webhook attempt.")
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Invalid or missing X-Vapi-Secret header",
-            )
+        allowed = _matches(x_vapi_secret, settings.VAPI_WEBHOOK_SECRET)
+    else:
+        allowed = _is_local(request)
+    if not allowed:
+        logger.warning("⛔ Unauthorized Vapi webhook attempt.")
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or missing X-Vapi-Secret header")
     return True
 
 
@@ -134,8 +144,8 @@ class EndCallRequest(BaseModel):
 # Web Voice Console & UI Routes (Zero-Cost Live Voice Simulator)
 # ---------------------------------------------------------------------------
 
-@app.get("/", response_class=HTMLResponse)
-@app.get("/voice-call", response_class=HTMLResponse)
+@app.get("/", response_class=HTMLResponse, dependencies=[Depends(require_local_or_api_key)])
+@app.get("/voice-call", response_class=HTMLResponse, dependencies=[Depends(require_local_or_api_key)])
 async def serve_voice_studio():
     """Serves the interactive voice telephony web console."""
     template_path = os.path.join(os.path.dirname(__file__), "templates", "index.html")
@@ -160,12 +170,11 @@ async def health_check():
         "status": "healthy",
         "service": "voice-agent",
         "active_sessions": len(active_sessions),
-        "scheduler_running": True,
-        "pilot_number": settings.PILOT_PHONE_NUMBER,
+        "scheduler_running": get_scheduler().scheduler.running,
     }
 
 
-@app.get("/api/greeting-audio")
+@app.get("/api/greeting-audio", dependencies=[Depends(require_local_or_api_key)])
 async def get_greeting_audio():
     """Returns the opening greeting audio synthesized with Microsoft Neural Indian female voice."""
     greeting = GREETING
@@ -191,12 +200,12 @@ def _format_history_transcript(history_list: List[Any]) -> str:
     return "\n".join(lines)
 
 
-@app.post("/api/voice-turn")
+@app.post("/api/voice-turn", dependencies=[Depends(require_local_or_api_key)])
 async def handle_voice_turn(payload: VoiceTurnRequest):
     """Processes a spoken utterance turn with Azure GPT-4o, runs tools, and synthesizes neural audio."""
     call_id = payload.call_id
     user_text = payload.message.strip()
-    recipient_phone = payload.recipient_phone or settings.PILOT_PHONE_NUMBER
+    recipient_phone = settings.PILOT_PHONE_NUMBER  # simulator never targets other numbers
 
     session = get_or_create_session(call_id, recipient_phone)
 
@@ -255,7 +264,7 @@ async def handle_voice_turn(payload: VoiceTurnRequest):
                     "result": tool_result,
                 })
 
-                if fn_name == "classify_lead" and fn_args.get("classification") == "hot":
+                if tool_result.get("whatsapp"):
                     mid_call_whatsapp_body = mid_call_message(
                         fn_args.get('products', 'your brand'),
                         settings.MY_CONTACT_NUMBER,
@@ -297,6 +306,9 @@ async def handle_voice_turn(payload: VoiceTurnRequest):
             "tool_events": tool_events,
             "classification": session.classification,
             "mid_call_whatsapp": mid_call_whatsapp_body,
+            "mid_call_whatsapp_status": next(
+                (e["result"]["whatsapp"] for e in tool_events if e["result"].get("whatsapp")), None
+            ),
             "session_state": {
                 "products": session.products,
                 "budget": session.budget,
@@ -310,11 +322,11 @@ async def handle_voice_turn(payload: VoiceTurnRequest):
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@app.post("/api/end-call")
+@app.post("/api/end-call", dependencies=[Depends(require_local_or_api_key)])
 async def handle_end_call(payload: EndCallRequest):
     """Ends the live web call and generates the post-call WhatsApp follow-up."""
     call_id = payload.call_id
-    recipient_phone = payload.recipient_phone or settings.PILOT_PHONE_NUMBER
+    recipient_phone = settings.PILOT_PHONE_NUMBER
     session = get_or_create_session(call_id, recipient_phone)
 
     history = web_conversation_history.get(call_id, [])
@@ -338,15 +350,13 @@ async def handle_end_call(payload: EndCallRequest):
             temperature=0.6,
         )
         follow_up = response.choices[0].message.content or ""
-        session.whatsapp_post_call_sent = True
-        save_session_to_db(session)
-
-        # Also dispatch to WhatsApp service (dry run or Twilio)
-        await send_whatsapp_message(to_number=recipient_phone, message_body=follow_up)
+        # The browser simulator never sends a real message
+        await send_whatsapp_message(to_number=recipient_phone, message_body=follow_up, dry_run=True)
 
         return {
             "status": "success",
             "follow_up_message": follow_up,
+            "delivery": "simulated",
         }
     except Exception as e:
         logger.error(f"Error generating follow-up: {e}")
@@ -357,7 +367,7 @@ async def handle_end_call(payload: EndCallRequest):
 # Vapi Telephony Outbound & Webhook Routes
 # ---------------------------------------------------------------------------
 
-@app.post("/trigger-call", dependencies=[Depends(verify_api_key)])
+@app.post("/trigger-call", dependencies=[Depends(require_local_or_api_key)])
 async def trigger_outbound_call(payload: TriggerCallRequest):
     """Triggers an autonomous outbound call via Vapi API."""
     target_phone = payload.phone_number or settings.PILOT_PHONE_NUMBER
@@ -374,52 +384,28 @@ async def trigger_outbound_call(payload: TriggerCallRequest):
             detail="VAPI_PHONE_NUMBER_ID or VAPI_ASSISTANT_ID is not configured. Please run setup_vapi.py first.",
         )
 
-    headers = {
-        "Authorization": f"Bearer {settings.VAPI_API_KEY}",
-        "Content-Type": "application/json",
-    }
-
-    body = {
-        "assistantId": settings.VAPI_ASSISTANT_ID,
-        "phoneNumberId": settings.VAPI_PHONE_NUMBER_ID,
-        "customer": {
-            "number": target_phone,
-            "name": payload.customer_name,
-        },
-    }
-
     logger.info(f"📞 Dispatching outbound call to {target_phone} via Vapi...")
 
-    async with httpx.AsyncClient() as client:
-        try:
-            response = await client.post(
-                "https://api.vapi.ai/call",
-                json=body,
-                headers=headers,
-                timeout=15.0,
-            )
-            response.raise_for_status()
-            call_data = response.json()
-            call_id = call_data.get("id", "unknown_call")
-            
-            get_or_create_session(call_id=call_id, phone_number=target_phone)
-
-            logger.info(f"✅ Call successfully initiated! Call ID: {call_id}")
-            return {
-                "status": "success",
-                "message": f"Call initiated to {target_phone}",
-                "call_id": call_id,
-                "data": call_data,
-            }
-        except httpx.HTTPStatusError as e:
-            logger.error(f"❌ Vapi API Error ({e.response.status_code}): {e.response.text}")
-            raise HTTPException(
-                status_code=e.response.status_code,
-                detail=f"Vapi Error: {e.response.text}",
-            )
-        except Exception as e:
-            logger.error(f"❌ Failed to trigger call: {e}")
-            raise HTTPException(status_code=500, detail=str(e))
+    try:
+        call_data = await place_call(target_phone, payload.customer_name)
+        call_id = call_data.get("id", "unknown_call")
+        get_or_create_session(call_id=call_id, phone_number=target_phone)
+        logger.info(f"✅ Call successfully initiated! Call ID: {call_id}")
+        return {
+            "status": "success",
+            "message": f"Call initiated to {target_phone}",
+            "call_id": call_id,
+            "data": call_data,
+        }
+    except httpx.HTTPStatusError as e:
+        logger.error(f"❌ Vapi API Error ({e.response.status_code}): {e.response.text}")
+        raise HTTPException(
+            status_code=e.response.status_code,
+            detail=f"Vapi Error: {e.response.text}",
+        )
+    except Exception as e:
+        logger.error(f"❌ Failed to trigger call: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.post("/vapi/webhook", dependencies=[Depends(verify_webhook_secret)])
@@ -524,9 +510,11 @@ async def _process_post_call_follow_up(call_id: str, transcript: str, customer_n
             temperature=0.6,
         )
         whatsapp_body = response.choices[0].message.content or ""
-        await send_whatsapp_message(to_number=customer_number, message_body=whatsapp_body)
+        if not await send_whatsapp_message(to_number=customer_number, message_body=whatsapp_body):
+            logger.error(f"❌ Post-call WhatsApp was not sent to {customer_number}.")
+            return
         session.whatsapp_post_call_sent = True
         save_session_to_db(session)
-        logger.info(f"✅ Post-call WhatsApp successfully delivered to {customer_number}!")
+        logger.info(f"✅ Post-call WhatsApp handled for {customer_number} ({delivery_mode()}).")
     except Exception as e:
         logger.error(f"❌ Failed to generate post-call follow-up: {e}")

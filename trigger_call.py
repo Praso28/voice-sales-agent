@@ -23,13 +23,20 @@ def trigger_call(phone_number: str, name: str = "Valued Prospect"):
         # 1. Try via local FastAPI backend
         local_url = f"http://localhost:{settings.PORT}/trigger-call"
         print(f"Attempting dispatch via local backend: {local_url}...")
-        res = requests.post(local_url, json={"phone_number": target_number, "customer_name": name}, timeout=8)
+        headers = {"X-API-Key": settings.API_SECRET_KEY} if settings.API_SECRET_KEY else {}
+        res = requests.post(local_url, json={"phone_number": target_number, "customer_name": name}, headers=headers, timeout=20)
         if res.status_code == 200:
             print("\n✅ Call triggered successfully via local backend!")
             print(res.json())
             return
-    except Exception:
-        print("ℹ️ Local backend not reachable on localhost. Attempting direct Vapi API call...")
+        # The backend answered, so do not dial a second time
+        print(f"\n❌ Backend error ({res.status_code}): {res.text}\n")
+        return
+    except requests.ConnectionError:
+        print("ℹ️ Local backend not running. Calling the Vapi API directly...")
+    except requests.RequestException as e:
+        print(f"\n❌ No clear answer from the backend ({e}). Not retrying, to avoid a double call.\n")
+        return
 
     # 2. Direct Vapi API Fallback
     if not settings.VAPI_API_KEY or not settings.VAPI_ASSISTANT_ID or not settings.VAPI_PHONE_NUMBER_ID:

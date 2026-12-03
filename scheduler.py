@@ -7,14 +7,22 @@ from typing import Optional
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.jobstores.sqlalchemy import SQLAlchemyJobStore
 from config import settings
+from services.vapi import is_vapi_configured, place_call
 
 logger = logging.getLogger(__name__)
 
 
-def _execute_callback_job(target_phone: str, notes: str):
-    """Top-level serializable callback function executed when scheduled time arrives."""
-    logger.info(f"⏰ [CALLBACK TRIGGERED] Target: {target_phone} | Context: {notes}")
-    print(f"\n⏰ [SCHEDULED CALLBACK FIRED] Time to call {target_phone}!\nNotes: {notes}\n")
+async def _execute_callback_job(target_phone: str, notes: str):
+    """Runs when a callback is due. Places the call if Vapi is configured."""
+    logger.info(f"⏰ Callback due for {target_phone}. Context: {notes}")
+    if settings.DRY_RUN or not is_vapi_configured():
+        logger.warning("Callback not dialled: DRY_RUN is on or Vapi is not configured.")
+        return
+    try:
+        call = await place_call(target_phone)
+        logger.info(f"📞 Callback call started: {call.get('id')}")
+    except Exception as e:
+        logger.error(f"Callback call failed for {target_phone}: {e}")
 
 
 class CallbackScheduler:
@@ -47,8 +55,10 @@ class CallbackScheduler:
             self._is_running = False
             logger.info("📅 Callback scheduler stopped.")
 
-    def add_callback_job(self, target_phone: str, run_date: datetime, notes: str):
+    def add_callback_job(self, target_phone: str, run_date: datetime, notes: str) -> bool:
         """Schedules a callback event persisted in SQLite."""
+        if not self._is_running:
+            return False
         job_id = f"callback_{target_phone}_{int(run_date.timestamp())}"
         
         self.scheduler.add_job(
@@ -58,8 +68,10 @@ class CallbackScheduler:
             args=[target_phone, notes],
             id=job_id,
             replace_existing=True,
+            misfire_grace_time=3600,
         )
         logger.info(f"✅ Persistent Job {job_id} scheduled for {run_date} to {target_phone}")
+        return True
 
 
 # Global singleton instance
