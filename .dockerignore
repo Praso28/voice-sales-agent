@@ -8,6 +8,6 @@ __pycache__/
 *.pyc
 *.db
 logsEbox.txt
-ElevateBox_SDE_Intern_Assignment.md
+*Assignment*.md
 tests/
 .github/
