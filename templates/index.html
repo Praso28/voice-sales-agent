@@ -358,7 +358,12 @@
       const stale = () => id !== callId || !live;
       try {
         const res = await fetch('/api/voice-turn', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ call_id: id, message: text }) });
-        if (!res.ok) throw new Error(`Server returned ${res.status}`);
+        if (!res.ok) {
+          const detail = await res.json().then(d => d.detail, () => null);
+          const error = new Error(`Server returned ${res.status}`);
+          if (res.status === 429 && typeof detail === 'string') error.friendly = detail;
+          throw error;
+        }
         await readLines(res, data => {
           if (stale()) return;
           if (data.type === 'audio') {
@@ -377,7 +382,7 @@
         if (!finished && !stale()) throw new Error('The reply was cut off');
       } catch (e) {
         console.error(e);
-        if (!stale()) $('caption').textContent = 'That turn failed. Check the server log and try again.';
+        if (!stale()) $('caption').textContent = e.friendly || 'That turn failed. Check the server log and try again.';
       }
       // A newer call owns these flags once this one has been left behind
       if (id !== callId) return true;

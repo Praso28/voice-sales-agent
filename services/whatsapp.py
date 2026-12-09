@@ -6,6 +6,7 @@ import os
 import sys
 from typing import Optional
 from config import settings
+from guard import mask_phone
 
 if sys.platform == "win32":
     try:
@@ -81,8 +82,7 @@ async def send_whatsapp_message(
             try:
                 # Offload blocking network call to thread pool
                 sid = await asyncio.to_thread(_send_twilio_sync, recipient, sender, message_body)
-                logger.info(f"✅ [TWILIO WHATSAPP SENT] Attempt {attempt} | SID: {sid} -> {recipient}")
-                _safe_log_print(f"\n📲 [WHATSAPP SENT via Twilio -> {recipient}]:\n{message_body}\n")
+                logger.info(f"✅ [TWILIO WHATSAPP SENT] Attempt {attempt} | SID: {sid} -> {mask_phone(recipient)}")
                 return True
             except Exception as e:
                 logger.warning(f"⚠️ [TWILIO WHATSAPP ATTEMPT {attempt} FAILED]: {e}")
@@ -91,13 +91,13 @@ async def send_whatsapp_message(
                     await asyncio.sleep(0.5 * attempt)
                 else:
                     logger.error(f"❌ [TWILIO WHATSAPP FAILED PERMANENTLY]: {e}")
-                    _safe_log_print(f"\n⚠️ [WHATSAPP ERROR] Failed after {max_retries + 1} attempts: {e}\n[Payload]:\n{message_body}\n")
+                    _safe_log_print(f"\n⚠️ [WHATSAPP ERROR] Failed after {max_retries + 1} attempts: {e}\n")
                     return False
         return False
     else:
         # Dry-run / Pilot simulation mode
-        logger.info(f"ℹ️ [WHATSAPP SIMULATED -> {recipient}]:")
-        _safe_log_print(f"\n📲 [WHATSAPP SIMULATED -> {recipient}]:\n{message_body}\n")
+        logger.info(f"ℹ️ [WHATSAPP SIMULATED -> {mask_phone(recipient)}]:")
+        _safe_log_print(f"\n📲 [WHATSAPP SIMULATED -> {mask_phone(recipient)}]:\n{message_body}\n")
         return True
 
 

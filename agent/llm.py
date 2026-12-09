@@ -6,6 +6,9 @@ from typing import Union
 from openai import OpenAI, AsyncOpenAI, AzureOpenAI, AsyncAzureOpenAI
 from config import settings
 
+# A slow provider should fail the turn rather than hang the call
+CLIENT_OPTIONS = dict(timeout=settings.LLM_TIMEOUT_SECONDS, max_retries=2)
+
 logger = logging.getLogger(__name__)
 
 
@@ -37,6 +40,7 @@ def get_sync_llm_client() -> Union[OpenAI, AzureOpenAI]:
             return OpenAI(
                 base_url=settings.AZURE_OPENAI_ENDPOINT,
                 api_key=settings.AZURE_OPENAI_API_KEY,
+                **CLIENT_OPTIONS,
             )
         else:
             logger.info("Using Classic Azure OpenAI Service client (Sync)")
@@ -44,10 +48,11 @@ def get_sync_llm_client() -> Union[OpenAI, AzureOpenAI]:
                 api_key=settings.AZURE_OPENAI_API_KEY,
                 azure_endpoint=settings.AZURE_OPENAI_ENDPOINT,
                 api_version=settings.AZURE_OPENAI_API_VERSION,
+                **CLIENT_OPTIONS,
             )
     else:
         logger.info("Using standard OpenAI client (Sync)")
-        return OpenAI(api_key=settings.OPENAI_API_KEY or "dummy_key")
+        return OpenAI(api_key=settings.OPENAI_API_KEY or "dummy_key", **CLIENT_OPTIONS)
 
 
 @lru_cache(maxsize=1)  # one client, so turns reuse the open connection
@@ -59,6 +64,7 @@ def get_async_llm_client() -> Union[AsyncOpenAI, AsyncAzureOpenAI]:
             return AsyncOpenAI(
                 base_url=settings.AZURE_OPENAI_ENDPOINT,
                 api_key=settings.AZURE_OPENAI_API_KEY,
+                **CLIENT_OPTIONS,
             )
         else:
             logger.info("Using Classic Azure OpenAI Service client (Async)")
@@ -66,7 +72,8 @@ def get_async_llm_client() -> Union[AsyncOpenAI, AsyncAzureOpenAI]:
                 api_key=settings.AZURE_OPENAI_API_KEY,
                 azure_endpoint=settings.AZURE_OPENAI_ENDPOINT,
                 api_version=settings.AZURE_OPENAI_API_VERSION,
+                **CLIENT_OPTIONS,
             )
     else:
         logger.info("Using standard OpenAI client (Async)")
-        return AsyncOpenAI(api_key=settings.OPENAI_API_KEY or "dummy_key")
+        return AsyncOpenAI(api_key=settings.OPENAI_API_KEY or "dummy_key", **CLIENT_OPTIONS)

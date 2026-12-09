@@ -42,6 +42,14 @@ class Settings(BaseSettings):
     VAPI_WEBHOOK_SECRET: Optional[str] = None
     ALLOWED_HOSTS: List[str] = []  # extra CORS origins
 
+    # Abuse and cost limits (each request to the model costs money)
+    RATE_LIMIT_PER_MINUTE: int = 30
+    MAX_MESSAGE_CHARS: int = 1000
+    MAX_TURNS_PER_CALL: int = 50
+    MAX_LIVE_CALLS: int = 200
+    CALL_IDLE_SECONDS: int = 3600
+    LLM_TIMEOUT_SECONDS: float = 30.0
+
     # Operation Mode
     DRY_RUN: bool = False
 

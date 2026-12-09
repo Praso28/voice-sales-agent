@@ -24,10 +24,11 @@ import httpx
 from fastapi import FastAPI, HTTPException, Request, BackgroundTasks, Header, Depends, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from business import AGENT_NAME, BUSINESS_NAME, GREETING, mid_call_message
 from config import settings
+from guard import ConversationStore, RateLimiter, mask_phone
 from scheduler import get_scheduler
 from agent.tools import (
     execute_tool_call,
@@ -50,7 +51,8 @@ logging.basicConfig(
 logger = logging.getLogger("voice_agent")
 
 # Conversation history cache for interactive web sessions
-web_conversation_history: Dict[str, List[Dict[str, Any]]] = {}
+web_conversation_history = ConversationStore(settings.MAX_LIVE_CALLS, settings.CALL_IDLE_SECONDS)
+rate_limiter = RateLimiter(settings.RATE_LIMIT_PER_MINUTE)
 
 
 # ---------------------------------------------------------------------------
@@ -59,6 +61,8 @@ web_conversation_history: Dict[str, List[Dict[str, Any]]] = {}
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    for problem in config_problems():
+        logger.warning(f"⚠️ Config: {problem}")
     scheduler = get_scheduler()
     scheduler.start()
     logger.info("🚀 Voice agent backend initialized with persistent SQLite jobstore.")
@@ -72,7 +76,23 @@ app = FastAPI(
     version="1.0.0",
     description="Voice and WhatsApp sales agent proof of concept",
     lifespan=lifespan,
+    docs_url=None, redoc_url=None, openapi_url=None,  # no public API explorer
 )
+
+CONTENT_SECURITY_POLICY = (
+    "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data:; media-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'"
+)
+
+
+@app.middleware("http")
+async def security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    response.headers.setdefault("Content-Security-Policy", CONTENT_SECURITY_POLICY)
+    return response
 
 # Configurable CORS origins
 app.add_middleware(
@@ -111,6 +131,30 @@ async def require_local_or_api_key(request: Request, x_api_key: Optional[str] = 
     raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or missing X-API-Key header")
 
 
+async def limit_rate(request: Request):
+    """Caps requests per client, since every turn spends model and speech credits."""
+    rate_limiter.check(request.client.host if request.client else "unknown")
+
+
+def config_problems() -> List[str]:
+    """Settings that are missing or inconsistent, as plain sentences (never values)."""
+    problems = []
+    if not is_azure_configured() and not settings.OPENAI_API_KEY:
+        problems.append("No model key is set, so conversations will fail.")
+    if not settings.API_SECRET_KEY:
+        problems.append("API_SECRET_KEY is not set, so only requests from this machine are accepted.")
+    if settings.VAPI_API_KEY:
+        if not settings.VAPI_WEBHOOK_SECRET:
+            problems.append("VAPI_WEBHOOK_SECRET is not set, so the Vapi webhook only accepts local requests.")
+        if not settings.VAPI_ASSISTANT_ID or not settings.VAPI_PHONE_NUMBER_ID:
+            problems.append("Vapi is set up halfway: VAPI_ASSISTANT_ID or VAPI_PHONE_NUMBER_ID is missing.")
+        if not settings.SERVER_BASE_URL:
+            problems.append("SERVER_BASE_URL is not set, so Vapi cannot reach the webhook.")
+    if delivery_mode() == "unconfigured":
+        problems.append("Twilio is not configured, so WhatsApp messages cannot be sent.")
+    return problems
+
+
 async def verify_webhook_secret(request: Request, x_vapi_secret: Optional[str] = Header(None)):
     """Remote webhook calls must carry the shared secret."""
     if settings.VAPI_WEBHOOK_SECRET:
@@ -133,13 +177,13 @@ class TriggerCallRequest(BaseModel):
 
 
 class VoiceTurnRequest(BaseModel):
-    call_id: str
-    message: str
+    call_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")
+    message: str = Field(min_length=1, max_length=settings.MAX_MESSAGE_CHARS)
     recipient_phone: Optional[str] = None
 
 
 class EndCallRequest(BaseModel):
-    call_id: str
+    call_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")
     recipient_phone: Optional[str] = None
 
 
@@ -174,10 +218,13 @@ async def health_check():
         "service": "voice-agent",
         "active_sessions": len(active_sessions),
         "scheduler_running": get_scheduler().scheduler.running,
+        "ready": not any("model" in p for p in config_problems()) and get_scheduler().scheduler.running,
+        "whatsapp": delivery_mode(),
+        "warnings": len(config_problems()),
     }
 
 
-@app.get("/api/greeting-audio", dependencies=[Depends(require_local_or_api_key)])
+@app.get("/api/greeting-audio", dependencies=[Depends(require_local_or_api_key), Depends(limit_rate)])
 async def get_greeting_audio():
     """Returns the opening greeting audio synthesized with Microsoft Neural Indian female voice."""
     greeting = GREETING
@@ -278,6 +325,7 @@ async def _run_voice_turn(call_id: str, user_text: str, events: asyncio.Queue):
                 {"role": "assistant", "content": GREETING},
             ]
         history = web_conversation_history[call_id]
+        web_conversation_history.touch(call_id)
         history.append({"role": "user", "content": user_text})
 
         client = get_async_llm_client()
@@ -372,9 +420,13 @@ async def _run_voice_turn(call_id: str, user_text: str, events: asyncio.Queue):
         events.put_nowait({"type": "error"})
 
 
-@app.post("/api/voice-turn", dependencies=[Depends(require_local_or_api_key)])
+@app.post("/api/voice-turn", dependencies=[Depends(require_local_or_api_key), Depends(limit_rate)])
 async def handle_voice_turn(payload: VoiceTurnRequest):
     """Streams one dialogue turn as JSON lines: an "audio" line per sentence, then "done" or "error"."""
+    web_conversation_history.prune()
+    history = web_conversation_history.get(payload.call_id)
+    if history is not None and web_conversation_history.turns(history) >= settings.MAX_TURNS_PER_CALL:
+        raise HTTPException(status_code=429, detail="This call has reached its turn limit. Start a new call.")
     events: asyncio.Queue = asyncio.Queue()
     # Runs on its own so tools and the transcript still complete if the browser disconnects
     task = asyncio.create_task(_run_voice_turn(payload.call_id, payload.message.strip(), events))
@@ -394,7 +446,7 @@ async def handle_voice_turn(payload: VoiceTurnRequest):
     return StreamingResponse(lines(), media_type="application/x-ndjson")
 
 
-@app.post("/api/end-call", dependencies=[Depends(require_local_or_api_key)])
+@app.post("/api/end-call", dependencies=[Depends(require_local_or_api_key), Depends(limit_rate)])
 async def handle_end_call(payload: EndCallRequest):
     """Ends the live web call and generates the post-call WhatsApp follow-up."""
     call_id = payload.call_id
@@ -439,7 +491,7 @@ async def handle_end_call(payload: EndCallRequest):
 # Vapi Telephony Outbound & Webhook Routes
 # ---------------------------------------------------------------------------
 
-@app.post("/trigger-call", dependencies=[Depends(require_local_or_api_key)])
+@app.post("/trigger-call", dependencies=[Depends(require_local_or_api_key), Depends(limit_rate)])
 async def trigger_outbound_call(payload: TriggerCallRequest):
     """Triggers an autonomous outbound call via Vapi API."""
     target_phone = payload.phone_number or settings.PILOT_PHONE_NUMBER
@@ -456,7 +508,7 @@ async def trigger_outbound_call(payload: TriggerCallRequest):
             detail="VAPI_PHONE_NUMBER_ID or VAPI_ASSISTANT_ID is not configured. Please run setup_vapi.py first.",
         )
 
-    logger.info(f"📞 Dispatching outbound call to {target_phone} via Vapi...")
+    logger.info(f"📞 Dispatching outbound call to {mask_phone(target_phone)} via Vapi...")
 
     try:
         call_data = await place_call(target_phone, payload.customer_name)
@@ -562,7 +614,7 @@ async def _process_post_call_follow_up(call_id: str, transcript: str, customer_n
     if not transcript:
         transcript = f"Prospect call regarding e-commerce website development. Classification: {session.classification or 'Warm'}."
 
-    logger.info(f"🤖 Generating AI follow-up for {customer_number} from transcript...")
+    logger.info(f"🤖 Generating AI follow-up for {mask_phone(customer_number)} from transcript...")
 
     client = get_async_llm_client()
     model_name = get_model_name()
@@ -583,10 +635,10 @@ async def _process_post_call_follow_up(call_id: str, transcript: str, customer_n
         )
         whatsapp_body = response.choices[0].message.content or ""
         if not await send_whatsapp_message(to_number=customer_number, message_body=whatsapp_body):
-            logger.error(f"❌ Post-call WhatsApp was not sent to {customer_number}.")
+            logger.error(f"❌ Post-call WhatsApp was not sent to {mask_phone(customer_number)}.")
             return
         session.whatsapp_post_call_sent = True
         save_session_to_db(session)
-        logger.info(f"✅ Post-call WhatsApp handled for {customer_number} ({delivery_mode()}).")
+        logger.info(f"✅ Post-call WhatsApp handled for {mask_phone(customer_number)} ({delivery_mode()}).")
     except Exception as e:
         logger.error(f"❌ Failed to generate post-call follow-up: {e}")

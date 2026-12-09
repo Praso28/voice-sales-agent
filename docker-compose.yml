@@ -1,0 +1,13 @@
+services:
+  agent:
+    build: .
+    ports:
+      - "127.0.0.1:8000:8000"   # localhost only; put a TLS proxy in front to expose it
+    env_file: .env
+    environment:
+      DRY_RUN: "true"          # nothing is dialled or sent until you change this
+    volumes:
+      - agent-data:/data
+    restart: unless-stopped
+volumes:
+  agent-data:

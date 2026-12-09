@@ -7,6 +7,7 @@ from typing import Optional
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.jobstores.sqlalchemy import SQLAlchemyJobStore
 from config import settings
+from guard import mask_phone
 from services.vapi import is_vapi_configured, place_call
 
 logger = logging.getLogger(__name__)
@@ -14,7 +15,7 @@ logger = logging.getLogger(__name__)
 
 async def _execute_callback_job(target_phone: str, notes: str):
     """Runs when a callback is due. Places the call if Vapi is configured."""
-    logger.info(f"⏰ Callback due for {target_phone}. Context: {notes}")
+    logger.info(f"⏰ Callback due for {mask_phone(target_phone)}.")
     if settings.DRY_RUN or not is_vapi_configured():
         logger.warning("Callback not dialled: DRY_RUN is on or Vapi is not configured.")
         return
@@ -22,7 +23,7 @@ async def _execute_callback_job(target_phone: str, notes: str):
         call = await place_call(target_phone)
         logger.info(f"📞 Callback call started: {call.get('id')}")
     except Exception as e:
-        logger.error(f"Callback call failed for {target_phone}: {e}")
+        logger.error(f"Callback call failed for {mask_phone(target_phone)}: {e}")
 
 
 class CallbackScheduler:
@@ -70,7 +71,7 @@ class CallbackScheduler:
             replace_existing=True,
             misfire_grace_time=3600,
         )
-        logger.info(f"✅ Persistent Job {job_id} scheduled for {run_date} to {target_phone}")
+        logger.info(f"✅ Persistent callback job scheduled for {run_date} to {mask_phone(target_phone)}")
         return True
 
 

@@ -155,8 +155,15 @@ def load_session_from_db(call_id: str, db_path: Optional[str] = None) -> Optiona
     return None
 
 
-# Memory cache for fast lookups
+# Memory cache for fast lookups. Sessions are also in SQLite, so the oldest can be dropped.
 active_sessions: Dict[str, CallSession] = {}
+MAX_CACHED_SESSIONS = 1000
+
+
+def _cache(session: CallSession) -> None:
+    active_sessions[session.call_id] = session
+    while len(active_sessions) > MAX_CACHED_SESSIONS:
+        active_sessions.pop(next(iter(active_sessions)))
 
 
 def get_or_create_session(call_id: str, phone_number: str = "", db_path: Optional[str] = None) -> CallSession:
@@ -166,14 +173,14 @@ def get_or_create_session(call_id: str, phone_number: str = "", db_path: Optiona
 
     db_session = load_session_from_db(call_id, db_path)
     if db_session:
-        active_sessions[call_id] = db_session
+        _cache(db_session)
         return db_session
 
     new_session = CallSession(
         call_id=call_id,
         phone_number=phone_number or settings.PILOT_PHONE_NUMBER,
     )
-    active_sessions[call_id] = new_session
+    _cache(new_session)
     save_session_to_db(new_session, db_path)
     return new_session
 
